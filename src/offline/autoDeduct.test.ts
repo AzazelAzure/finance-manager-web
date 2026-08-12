@@ -8,6 +8,7 @@ import {
   runAutoDeductDueTodayCheck,
   shouldEnqueueAutoDeduct,
 } from "./autoDeduct";
+import { collectAutoDeductReplaceRemaps } from "./autoDeductRemap";
 import type { TransactionCreateRequest, TransactionRecord, UpcomingExpenseRecord } from "../api/types";
 
 const baseBill: UpcomingExpenseRecord = {
@@ -250,5 +251,94 @@ describe("partial-pay parity (F-004)", () => {
     expect(auto.tx_type).toBe(manual.tx_type);
     expect(auto.bill).toBe(manual.bill);
     expect(auto.auto_deducted).toBe(true);
+  });
+});
+
+describe("auto_deduct_resolution replace remaps (HFM-AD-1 amend)", () => {
+  it("maps replace accepted item to pending → server identity", () => {
+    const key = "idem-replace-1";
+    const collected = collectAutoDeductReplaceRemaps(key, {
+      accepted: [
+        {
+          tx_id: "srv-1",
+          date: "2026-08-01",
+          description: "Rent",
+          amount: "-1000.00",
+          source: "Checking",
+          currency: "USD",
+          tags: [],
+          tx_type: "EXPENSE",
+          category: "",
+          bill: "Rent",
+          auto_deducted: true,
+          auto_deduct_resolution: "replace",
+        },
+      ],
+    });
+    expect(collected.ok).toBe(true);
+    if (!collected.ok) {
+      return;
+    }
+    expect(collected.remaps).toEqual([
+      {
+        pendingTxId: `pending:${key}`,
+        serverTx: expect.objectContaining({ tx_id: "srv-1", bill: "Rent", auto_deducted: true }),
+      },
+    ]);
+  });
+
+  it("ignores accepted resolution and omits non-auto-deduct fields", () => {
+    const collected = collectAutoDeductReplaceRemaps("k", {
+      accepted: [
+        { tx_id: "a1", auto_deduct_resolution: "accepted", auto_deducted: true, bill: "Rent" },
+        { tx_id: "a2" },
+      ],
+    });
+    expect(collected.ok).toBe(true);
+    if (!collected.ok) {
+      return;
+    }
+    expect(collected.remaps).toEqual([]);
+  });
+
+  it("bulk same-key slots remap only the replace index", () => {
+    const key = "bulk-key";
+    const collected = collectAutoDeductReplaceRemaps(key, {
+      accepted: [
+        {
+          tx_id: "winner",
+          auto_deduct_resolution: "accepted",
+          auto_deducted: true,
+          bill: "Rent",
+        },
+        {
+          tx_id: "winner",
+          auto_deduct_resolution: "replace",
+          auto_deducted: true,
+          bill: "Rent",
+          date: "2026-08-01",
+          amount: "-10",
+          source: "Cash",
+          currency: "USD",
+          tags: [],
+          tx_type: "EXPENSE",
+          category: "",
+        },
+      ],
+    });
+    expect(collected.ok).toBe(true);
+    if (!collected.ok) {
+      return;
+    }
+    expect(collected.remaps).toHaveLength(1);
+    expect(collected.remaps?.[0]?.pendingTxId).toBe(`pending:${key}:1`);
+    expect(collected.remaps?.[0]?.serverTx.tx_id).toBe("winner");
+  });
+
+  it("fails closed when replace item lacks tx_id", () => {
+    const collected = collectAutoDeductReplaceRemaps("k", {
+      accepted: [{ auto_deduct_resolution: "replace", bill: "Rent", auto_deducted: true }],
+    });
+    expect(collected.ok).toBe(false);
   });
 });

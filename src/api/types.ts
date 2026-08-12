@@ -129,10 +129,18 @@ export type TransactionsListResponse = {
   transactions?: TransactionRecord[];
 };
 
+/** Create-response accepted item; `auto_deduct_resolution` only when auto_deducted+bill. */
+export type AutoDeductResolution = "accepted" | "replace";
+
+export type TransactionAcceptedItem = Record<string, unknown> & {
+  tx_id?: string;
+  auto_deduct_resolution?: AutoDeductResolution;
+};
+
 export type TransactionMutationResult = {
-  accepted?: Array<Record<string, unknown>>;
+  accepted?: TransactionAcceptedItem[];
   rejected?: Array<Record<string, unknown>>;
-  updated?: Array<Record<string, unknown>>;
+  updated?: TransactionAcceptedItem[];
   snapshot?: Record<string, unknown>;
 };
 
