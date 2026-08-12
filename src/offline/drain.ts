@@ -16,12 +16,14 @@ import {
   classifyOutboxFailure,
   isTransactionPostOutboxRow,
   listOutboxOrdered,
+  OUTBOX_AUTO_DEDUCT_REMAP_FAILURE_DETAIL,
   parseApiDetailAsText,
   pendingTxIdForOutboxRow,
   persistOutboxSyncFailure,
   removeOutboxEntry,
   type OutboxSyncFailure,
 } from "./outbox";
+import { applyAutoDeductReplaceRemap } from "./autoDeductRemap";
 import { emitSyncState } from "./syncEvents";
 import { syncMinimalExchangeRates } from "./exchangeRates";
 import { requestPwaReadBypassAfterMutation } from "./pwaReadBypass";
@@ -122,7 +124,7 @@ export async function drainOutbox(): Promise<void> {
         continue;
       }
       try {
-        await api.request({
+        const response = await api.request({
           method: row.method,
           url: row.url,
           data: row.body,
@@ -131,6 +133,30 @@ export async function drainOutbox(): Promise<void> {
           },
           signal: ac.signal,
         });
+        // Remap `pending:*` → server winner before removing outbox correlation key.
+        if (isTransactionPostOutboxRow(row)) {
+          const remap = await applyAutoDeductReplaceRemap({
+            idempotencyKey: row.idempotencyKey,
+            responseData: response?.data,
+          });
+          if (!remap.ok) {
+            const pendingTxId = pendingTxIdForOutboxRow(row);
+            const syncFailure: OutboxSyncFailure = {
+              kind: "retryable",
+              detail: remap.reason || OUTBOX_AUTO_DEDUCT_REMAP_FAILURE_DETAIL,
+              failedAt: Date.now(),
+              ...(pendingTxId ? { pendingTxId } : {}),
+            };
+            await persistOutboxSyncFailure(row.id, row.echo, syncFailure);
+            // HTTP already succeeded — do not set wantsRetryAfterReachableError.
+            emitSyncState({
+              phase: "error",
+              detail: syncFailure.detail,
+              retryable: true,
+            });
+            return;
+          }
+        }
         await removeOutboxEntry(row.id);
       } catch (err: unknown) {
         if (axios.isCancel(err) || (err instanceof DOMException && err.name === "AbortError")) {

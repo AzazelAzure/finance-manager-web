@@ -15,6 +15,14 @@ export type OutboxSyncFailure = {
   pendingTxId?: string;
 };
 
+/**
+ * Successful HTTP create that still failed durable `pending:*` → server remap
+ * (`auto_deduct_resolution: "replace"`). Reuses `kind: "retryable"` so manual /
+ * next-cycle drain can re-POST safely; do not gate on reachability transitions.
+ */
+export const OUTBOX_AUTO_DEDUCT_REMAP_FAILURE_DETAIL =
+  "Could not remap auto-deduct to the server transaction. Retry sync.";
+
 function normPathForOutbox(url: string): string {
   const p = url.split("?")[0];
   return p.endsWith("/") || p.length === 0 ? p : `${p}/`;
