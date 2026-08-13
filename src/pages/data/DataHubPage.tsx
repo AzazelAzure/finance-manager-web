@@ -1,6 +1,7 @@
-import { useMemo, useState, useEffect, type ReactNode } from "react";
+import { useMemo, useState, useEffect, useRef, type ReactNode } from "react";
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import axios from "axios";
+import { useSearchParams } from "react-router-dom";
 import { Button } from "../../components/ui/Button";
 import { Card } from "../../components/ui/Card";
 import { ErrorState } from "../../components/ui/ErrorState";
@@ -9,6 +10,7 @@ import { LoadingState } from "../../components/ui/LoadingState";
 import { Modal } from "../../components/ui/Modal";
 import { TabPanel, Tabs } from "../../components/ui/Tabs";
 import {
+  applySourceBalanceRebuild,
   createCategory,
   createSource,
   createTag,
@@ -19,20 +21,25 @@ import {
   listSourceNames,
   listTags,
   listTransactionsForTotals,
+  previewSourceBalanceRebuild,
   renameCategory,
   renameTag,
+  type SourceBalanceRebuildRow,
   type SourceMutationPayload,
   updateSource,
 } from "../../api/lookups";
 import { getAppProfile } from "../../api/profile";
 import { fetchAppSnapshot } from "../../api/snapshot";
 import type { SourceRow, TransactionRecord } from "../../api/types";
-import { formatMoney } from "../../lib/money";
+import { formatMoney, toNumber } from "../../lib/money";
+import { sourceRebuildRowFlagged } from "../../lib/sourceBalanceInvariant";
 import { tr, useLocale } from "../../lib/i18n";
 import { HelpModeWrapper, useTour } from "../../components/tours/TourProvider";
 import { DATA_HUB_TOUR_ID, buildDataHubSteps } from "../../components/tours/DataHubTourSteps";
 import { readOptsFromQuery } from "../../offline/pwaReadBypass";
 import { SOURCE_ACCOUNT_TYPES, SOURCE_ACCOUNT_TYPE_OPTIONS } from "../../lib/sourceAccountTypes";
+import { preferOfflineCaches } from "../../offline/connectivity";
+import { outboxDepth } from "../../offline/outbox";
 
 type EntityType = "source" | "category" | "tag";
 
@@ -48,6 +55,14 @@ type SourceDraft = {
   amount: string;
   currency: string;
 };
+
+type RebuildDraftRow = SourceBalanceRebuildRow & { leftover: string };
+
+function proposedFromLedgerAndLeftover(transactionSum: string, leftover: string): string {
+  const sum = toNumber(transactionSum) ?? 0;
+  const left = toNumber(leftover) ?? 0;
+  return (sum + left).toFixed(2);
+}
 
 const DEFAULT_SOURCE_DRAFT: SourceDraft = {
   source: "",
@@ -118,11 +133,18 @@ export function DataHubPage(): ReactNode {
   const locale = useLocale();
   const { startTour, isTourCompleted } = useTour();
   const queryClient = useQueryClient();
+  const [searchParams] = useSearchParams();
   const [editor, setEditor] = useState<EditorState | null>(null);
   const [textDraft, setTextDraft] = useState("");
   const [sourceDraft, setSourceDraft] = useState<SourceDraft>(DEFAULT_SOURCE_DRAFT);
   const [editorError, setEditorError] = useState("");
   const [pendingDelete, setPendingDelete] = useState<Record<string, boolean>>({});
+  const [rebuildBlocked, setRebuildBlocked] = useState(true);
+  const [rebuildOpen, setRebuildOpen] = useState(false);
+  const [rebuildRows, setRebuildRows] = useState<RebuildDraftRow[]>([]);
+  const [rebuildError, setRebuildError] = useState("");
+  const [rebuildLoading, setRebuildLoading] = useState(false);
+  const rebuildAutoOpened = useRef(false);
 
   const profileQuery = useQuery({
     queryKey: ["profile", "settings"] as const,
@@ -149,6 +171,61 @@ export function DataHubPage(): ReactNode {
     queryKey: ["transactions", "category-totals"] as const,
     queryFn: listTransactionsForTotals,
   });
+
+  useEffect(() => {
+    async function refreshRebuildBlocked() {
+      const depth = await outboxDepth();
+      setRebuildBlocked(preferOfflineCaches() || depth > 0);
+    }
+    void refreshRebuildBlocked();
+    const onConnectivityChange = () => void refreshRebuildBlocked();
+    window.addEventListener("online", onConnectivityChange);
+    window.addEventListener("offline", onConnectivityChange);
+    window.addEventListener("fm-offline-queued", onConnectivityChange);
+    window.addEventListener("fm-api-reachable", onConnectivityChange);
+    return () => {
+      window.removeEventListener("online", onConnectivityChange);
+      window.removeEventListener("offline", onConnectivityChange);
+      window.removeEventListener("fm-offline-queued", onConnectivityChange);
+      window.removeEventListener("fm-api-reachable", onConnectivityChange);
+    };
+  }, []);
+
+  async function openRebuildPreview(): Promise<void> {
+    if (rebuildBlocked) {
+      return;
+    }
+    setRebuildError("");
+    setRebuildLoading(true);
+    try {
+      const rows = await previewSourceBalanceRebuild();
+      setRebuildRows(
+        rows
+          .filter((row) => row.source.trim().toLowerCase() !== "unknown")
+          .map((row) => ({
+            ...row,
+            leftover: "0.00",
+            proposed_amount: row.transaction_sum,
+          })),
+      );
+      setRebuildOpen(true);
+    } catch (error) {
+      setRebuildError(error instanceof Error ? error.message : tr("dataHub.rebuild.failed", locale));
+    } finally {
+      setRebuildLoading(false);
+    }
+  }
+
+  useEffect(() => {
+    if (rebuildAutoOpened.current) {
+      return;
+    }
+    if (searchParams.get("recalculate") !== "1" || rebuildBlocked) {
+      return;
+    }
+    rebuildAutoOpened.current = true;
+    void openRebuildPreview();
+  }, [rebuildBlocked, searchParams]);
 
   const categoryTotals = useMemo(() => toCategoryTotals(txForTotalsQuery.data ?? []), [txForTotalsQuery.data]);
   const tagFrequency = useMemo(() => toTagFrequency(txForTotalsQuery.data ?? []), [txForTotalsQuery.data]);
@@ -227,6 +304,27 @@ export function DataHubPage(): ReactNode {
       setSourceDraft(DEFAULT_SOURCE_DRAFT);
     },
     onError: (error) => setEditorError(parseApiError(error)),
+  });
+
+  const rebuildSaveMutation = useMutation({
+    mutationFn: async () => {
+      await applySourceBalanceRebuild(
+        rebuildRows.map((row) => ({
+          source: row.source,
+          proposed_amount: proposedFromLedgerAndLeftover(row.transaction_sum, row.leftover),
+        })),
+      );
+    },
+    onMutate: () => setRebuildError(""),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ["lookups"] });
+      void queryClient.invalidateQueries({ queryKey: ["sources", "all"] });
+      void queryClient.invalidateQueries({ queryKey: ["profile", "snapshot"] });
+      void queryClient.invalidateQueries({ queryKey: ["snapshot"] });
+      setRebuildOpen(false);
+      setRebuildRows([]);
+    },
+    onError: (error) => setRebuildError(parseApiError(error) || tr("dataHub.rebuild.saveFailed", locale)),
   });
 
   const deleteMutation = useMutation({
@@ -322,9 +420,19 @@ export function DataHubPage(): ReactNode {
           <div className="stack" style={{ gap: 10 }}>
             <div className="row-between">
               <h3 style={{ margin: 0 }}>{tr("common.sources", locale)}</h3>
-              <Button variant="secondary" onClick={() => openCreate("source")}>
-                {tr("common.add", locale)}
-              </Button>
+              <div style={{ display: "flex", gap: 8 }}>
+                <Button
+                  variant="secondary"
+                  disabled={rebuildBlocked || rebuildLoading}
+                  title={rebuildBlocked ? tr("dataHub.recalculate.blocked", locale) : undefined}
+                  onClick={() => void openRebuildPreview()}
+                >
+                  {rebuildLoading ? tr("dataHub.loading", locale) : tr("dataHub.recalculate", locale)}
+                </Button>
+                <Button variant="secondary" onClick={() => openCreate("source")}>
+                  {tr("common.add", locale)}
+                </Button>
+              </div>
             </div>
             {(sourcesQuery.data ?? []).length === 0 ? (
               <p className="muted-text" style={{ margin: 0 }}>
@@ -474,6 +582,7 @@ export function DataHubPage(): ReactNode {
       ) : (
         <Tabs
           idPrefix="datahub"
+          defaultIndex={searchParams.get("tab") === "sources" ? 1 : 0}
           tabs={[
             {
               id: "overview",
@@ -577,6 +686,98 @@ export function DataHubPage(): ReactNode {
           <Button disabled={!editorCanSave || saveMutation.isPending} onClick={() => saveMutation.mutate()}>
             {saveMutation.isPending ? "Saving..." : "Save"}
           </Button>
+        </div>
+      </Modal>
+
+      <Modal
+        open={rebuildOpen}
+        onClose={() => {
+          if (rebuildSaveMutation.isPending) {
+            return;
+          }
+          setRebuildOpen(false);
+          setRebuildRows([]);
+          setRebuildError("");
+        }}
+        title={tr("dataHub.rebuild.title", locale)}
+      >
+        <div className="stack" style={{ marginTop: 12 }}>
+          {rebuildError ? <ErrorState title={tr("dataHub.rebuild.failed", locale)} description={rebuildError} /> : null}
+          {rebuildRows.length > 0 && rebuildRows.every((row) => !sourceRebuildRowFlagged(row)) ? (
+            <p className="muted-text" style={{ margin: 0 }}>
+              {tr("dataHub.rebuild.emptyClean", locale)}
+            </p>
+          ) : null}
+          <div className="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>{tr("dashboard.balances.col.source", locale)}</th>
+                  <th className="num">{tr("dataHub.rebuild.current", locale)}</th>
+                  <th className="num">{tr("dataHub.rebuild.ledger", locale)}</th>
+                  <th className="num">{tr("dataHub.rebuild.opening", locale)}</th>
+                  <th className="num">{tr("dataHub.rebuild.unexplained", locale)}</th>
+                  <th className="num">{tr("dataHub.rebuild.leftover", locale)}</th>
+                  <th className="num">{tr("dataHub.rebuild.proposed", locale)}</th>
+                </tr>
+              </thead>
+              <tbody>
+                {rebuildRows.map((row) => {
+                  const flagged = sourceRebuildRowFlagged(row);
+                  const proposed = proposedFromLedgerAndLeftover(row.transaction_sum, row.leftover);
+                  return (
+                    <tr key={row.source}>
+                      <td>
+                        {row.source}
+                        {flagged ? (
+                          <span className="tx-badge tx-badge--muted" style={{ marginLeft: 6 }}>
+                            {tr("dataHub.rebuild.flagged", locale)}
+                          </span>
+                        ) : null}
+                      </td>
+                      <td className="num">{formatMoney(row.current_amount, row.currency)}</td>
+                      <td className="num">{formatMoney(row.transaction_sum, row.currency)}</td>
+                      <td className="num">{formatMoney(row.opening_amount, row.currency)}</td>
+                      <td className="num">{formatMoney(row.unexplained, row.currency)}</td>
+                      <td className="num">
+                        <input
+                          className="ui-input"
+                          value={row.leftover}
+                          aria-label={`${tr("dataHub.rebuild.leftover", locale)} ${row.source}`}
+                          onChange={(e) => {
+                            const leftover = e.target.value;
+                            setRebuildRows((prev) =>
+                              prev.map((item) => (item.source === row.source ? { ...item, leftover } : item)),
+                            );
+                          }}
+                        />
+                      </td>
+                      <td className="num">{formatMoney(proposed, row.currency)}</td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+          <div className="row-between">
+            <Button
+              variant="ghost"
+              disabled={rebuildSaveMutation.isPending}
+              onClick={() => {
+                setRebuildOpen(false);
+                setRebuildRows([]);
+                setRebuildError("");
+              }}
+            >
+              {tr("dataHub.rebuild.discard", locale)}
+            </Button>
+            <Button
+              disabled={rebuildSaveMutation.isPending || rebuildRows.length === 0}
+              onClick={() => rebuildSaveMutation.mutate()}
+            >
+              {rebuildSaveMutation.isPending ? "Saving..." : tr("dataHub.rebuild.save", locale)}
+            </Button>
+          </div>
         </div>
       </Modal>
     </div>

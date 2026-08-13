@@ -61,17 +61,29 @@ export function signedAmountFromTxLike(amountStr: string, txType: string): numbe
   return raw;
 }
 
-type MutableSource = { source: string; acc_type: string; amount: number; currency: string };
+type MutableSource = {
+  source: string;
+  acc_type: string;
+  amount: number;
+  currency: string;
+  opening_amount?: number;
+  transaction_sum?: number;
+  hasLedgerFields: boolean;
+};
 
 function cloneSourcesFromBase(base: SnapshotResponse): Map<string, MutableSource> {
   const m = new Map<string, MutableSource>();
   for (const row of base.source_balances) {
     const key = row.source.trim().toLowerCase();
+    const hasLedgerFields = row.opening_amount != null && row.opening_amount !== "" && row.transaction_sum != null && row.transaction_sum !== "";
     m.set(key, {
       source: row.source,
       acc_type: row.acc_type,
       amount: parseAmount(row.amount),
       currency: (row.currency || "USD").trim().toUpperCase(),
+      opening_amount: hasLedgerFields ? parseAmount(row.opening_amount ?? "0") : undefined,
+      transaction_sum: hasLedgerFields ? parseAmount(row.transaction_sum ?? "0") : undefined,
+      hasLedgerFields,
     });
   }
   return m;
@@ -87,12 +99,15 @@ async function applyTxToSourceBalance(
   let row = sources.get(key);
   if (!row) {
     const ccy = (tx.currency || "USD").toUpperCase();
-    row = { source: tx.source.trim(), acc_type: "UNKNOWN", amount: 0, currency: ccy };
+    row = { source: tx.source.trim(), acc_type: "UNKNOWN", amount: 0, currency: ccy, hasLedgerFields: false };
     sources.set(key, row);
   }
   const signed = signedAmountFromTxLike(tx.amount, tx.tx_type);
   const delta = (await cv.convert(signed, (tx.currency || "USD").toUpperCase(), row.currency)) * direction;
   row.amount = round2(row.amount + delta);
+  if (row.hasLedgerFields && row.transaction_sum != null) {
+    row.transaction_sum = round2(row.transaction_sum + delta);
+  }
 }
 
 function deleteEchoToRecord(echo: unknown): TransactionRecord | undefined {
@@ -747,6 +762,8 @@ export async function applyTransactionOutboxToSnapshot(
     acc_type: s.acc_type,
     amount: s.amount.toFixed(2),
     currency: s.currency,
+    opening_amount: s.hasLedgerFields && s.opening_amount != null ? s.opening_amount.toFixed(2) : undefined,
+    transaction_sum: s.hasLedgerFields && s.transaction_sum != null ? s.transaction_sum.toFixed(2) : undefined,
   }));
   const mergedSources = await applySourceOutboxToList(sourceRowsForOverlay);
   const source_balances = mergedSources.map((s) => ({
@@ -754,6 +771,8 @@ export async function applyTransactionOutboxToSnapshot(
     acc_type: s.acc_type,
     amount: s.amount,
     currency: s.currency,
+    opening_amount: s.opening_amount,
+    transaction_sum: s.transaction_sum,
   }));
 
   let snapshot = base.snapshot;

@@ -314,6 +314,8 @@ export function mergeSourceOutboxFifo(list: SourceRow[], rows: OutboxRow[]): Sou
           acc_type: patch.acc_type != null ? String(patch.acc_type).toUpperCase() : prev.acc_type,
           amount: patch.amount != null ? String(patch.amount) : prev.amount,
           currency: patch.currency != null ? String(patch.currency).toUpperCase() : prev.currency,
+          opening_amount: prev.opening_amount,
+          transaction_sum: prev.transaction_sum,
         });
       }
       continue;
