@@ -276,3 +276,29 @@ export async function downloadFullBackup(): Promise<void> {
   const res = await api.get("/finance/export/full/", { responseType: "blob" });
   triggerBlobDownload(res.data as Blob, `hfm_backup_${exportDateStamp()}.json`);
 }
+
+export type SourceBalanceRebuildRow = {
+  source: string;
+  acc_type: string;
+  currency: string;
+  current_amount: string;
+  opening_amount: string;
+  transaction_sum: string;
+  unexplained: string;
+  proposed_amount: string;
+};
+
+/** Online-only Data Hub preview. Does not write PaymentSource rows. */
+export async function previewSourceBalanceRebuild(): Promise<SourceBalanceRebuildRow[]> {
+  await assertExportOnline();
+  const { data } = await api.get<{ sources?: SourceBalanceRebuildRow[] }>("/finance/sources/balance_rebuild/");
+  return Array.isArray(data.sources) ? data.sources : [];
+}
+
+/** Online-only apply of user-accepted proposed amounts. */
+export async function applySourceBalanceRebuild(
+  sources: Array<{ source: string; proposed_amount: string }>,
+): Promise<void> {
+  await assertExportOnline();
+  await api.post("/finance/sources/balance_rebuild/", { sources });
+}

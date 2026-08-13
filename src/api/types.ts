@@ -37,7 +37,14 @@ export type FinancialSnapshotFields = {
 export type SnapshotResponse = {
   flow_series: Array<{ label: string; incoming: number; outgoing: number; leaks: number }>;
   expense_by_category: Array<{ name: string; value: number }>;
-  source_balances: Array<{ source: string; acc_type: string; amount: string; currency: string }>;
+  source_balances: Array<{
+    source: string;
+    acc_type: string;
+    amount: string;
+    currency: string;
+    opening_amount?: string;
+    transaction_sum?: string;
+  }>;
   daily_spend: Array<{ date: string; amount: number }>;
   daily_income: Array<{ date: string; amount: number }>;
   total_expenses_for_month: string | number;
@@ -106,6 +113,8 @@ export type SourceRow = {
   acc_type: string;
   currency: string;
   amount: string;
+  opening_amount?: string;
+  transaction_sum?: string;
 };
 
 export type TxType = "INCOME" | "EXPENSE" | "XFER_IN" | "XFER_OUT" | string;
